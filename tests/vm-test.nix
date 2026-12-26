@@ -20,6 +20,7 @@
 {
   pkgs,
   module,
+  primitiveModule,
 }:
 let
   tcpServer = pkgs.writeScript "test-tcp-server" ''
@@ -78,7 +79,10 @@ pkgs.testers.runNixOSTest {
   nodes.machine =
     { lib, ... }:
     {
-      imports = [ module ];
+      imports = [
+        module
+        primitiveModule
+      ];
       virtualisation.memorySize = 2048;
 
       environment.systemPackages = [
@@ -244,7 +248,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("container@alpha.service")
     machine.wait_for_unit("container@beta.service")
-    machine.wait_for_unit("extra-tailscale-routes-beta.service")
+    machine.wait_for_unit("extra-tailscale-beta-routes.service")
     machine.wait_for_unit("extra-tailscale-log-mirror-alpha.service")
 
     with subtest("tailscaled starts cleanly inside both containers and exposes read-only socket"):
@@ -358,7 +362,7 @@ pkgs.testers.runNixOSTest {
             "nixos-container run beta -- ip netns exec peer_b ss -ltn | grep -q '100.64.88.2:7777 '"
         )
         machine.wait_until_succeeds(
-            "nixos-container run beta -- nft list table ip extra_tailscale_dnat | grep -q '100.64.88.2'"
+            "nixos-container run beta -- nft list table ip tailscale_container_dnat | grep -q '100.64.88.2'"
         )
 
     with subtest("exposeToTailscale forwards tailscale0 ports (including reloaded 9003) to host 127.0.0.1 and blocks eth0"):

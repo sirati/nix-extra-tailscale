@@ -1,28 +1,30 @@
 # nix-extra-tailscale
 
-NixOS module for running additional isolated Tailscale instances inside `systemd-nspawn` containers with declarative port bridging and optional L3 peer DNAT.
+NixOS flake providing two layers for isolated Tailscale `systemd-nspawn` containers:
 
-Each entry under `services.extraTailscale.containers.<name>` creates a NixOS container in a private network namespace with its own `tailscaled`, `/dev/net/tun`, persistent `/var/lib/tailscale`, and `nftables` policy. Nothing from the host's main tailnet or WireGuard mesh enters the container.
+1. **Primitive (`nixosModules.primitive` -> `services.tailscaleContainers.<name>`)**: the reusable container, `tailscaled`, `nftables`, Unix-socket port bridge, L3 peer DNAT, and journal mirror building block. It installs no host CLI, so downstream modules (such as `CLIProxyAPI` or custom gateways) can build their own service and CLI on top without command conflicts.
+2. **Prebuilt module (`nixosModules.default` / `nixosModules.extraTailscale` -> `services.extraTailscale`)**: layered on `nixosModules.primitive` and `lib.mkCli`. Adds `<addressBase>.<index>.0/24` subnet defaults, `allowedUsers`/`allowedGroups` sudo rules, automatic unprivileged journal mirroring, system-wide `/etc/ssh/ssh_config` blocks, and the `extra-tailscale` host CLI with Bash, Zsh, and Fish completions.
+
+`lib.mkCli` is exported separately so downstream modules built on `nixosModules.primitive` can also generate their own named management CLI and shell completions without duplicating shell code.
 
 ## Modes of connectivity
 
-A container can use any combination of three mechanisms:
+Any container created through either layer supports all three mechanisms in combination:
 
 1. **Tailscale to host (`exposeToTailscale`)**. Opens selected TCP ports on `tailscale0` (and any configured `extraInterfaces` or `extraMacvlans`) inside the container and forwards connections through a bind-mounted Unix socket (`systemd-socket-proxyd`) to a host loopback port (`127.0.0.1:<hostPort>` by default). Container `nftables` drops those ports on `eth0`.
 2. **Host to container or Tailscale (`exposeToHost`, `socks5ProxyPort`, `httpProxyPort`)**. Listens on host `127.0.0.1:<hostPort>` and forwards connections through a bind-mounted Unix socket to a service inside the container (`127.0.0.1:<targetPort>`), to `tailscaled`'s built-in SOCKS5 or HTTP outbound proxy, or to a remote peer IP or MagicDNS name on the extra tailnet.
-3. **Host to remote peers at L3 (`exposePeers`)**. Assigns each listed peer a constant IP on the container's `/24` (`<addressBase>.<index>.16` and up), routes that `/24` into the container, and runs `ts-expose-sync` to keep `nftables` DNAT and masquerade pointed at the peer's current MagicDNS IP. Generates matching OpenSSH `Host <container>-<peer>` blocks in `/etc/ssh/ssh_config` when `sshConfig.enable` is true.
+3. **Host to remote peers at L3 (`exposePeers`)**. Assigns each listed peer a constant IP on the container's `/24` (`<prefix>.16` and up), routes that `/24` into the container, and runs `ts-expose-sync` to keep `nftables` DNAT and masquerade pointed at the peer's current MagicDNS IP.
 
 ## Security boundary
 
 - All firewall rules live inside the container (`nftables`); the host firewall is untouched apart from optional outbound NAT on container `ve-<name>` interfaces.
 - When `blockPrivateEgress` is true (the default), container `nftables` drops new outbound connections over `eth0` to RFC1918, CGNAT, loopback, link-local, multicast, reserved IPv4 ranges, and all IPv6 on `eth0`. The container reaches the public internet (Tailscale control plane, DERP, DNS, public peers) without reaching the host, LAN, WireGuard mesh, main tailnet, or other containers.
-- When a container defines no inbound ports (`exposeToTailscale == []` and `extraAllowed*Ports == []`), `tailscale.shieldsUp` defaults to `true`, so `extra-tailscale <name> up` passes `--shields-up` and `nftables` drops all unsolicited traffic on `tailscale0`.
-- When inbound ports are defined, `tailscale.shieldsUp` defaults to `false`, and `nftables` opens only those ports on `tailscale0` and configured extra interfaces.
+- When a container defines no inbound ports (`exposeToTailscale == []` and `extraAllowed*Ports == []`), `tailscale.shieldsUp` defaults to `true`. When inbound ports are defined, `tailscale.shieldsUp` defaults to `false`, and `nftables` opens only those ports on `tailscale0` and configured extra interfaces.
 - Container `reloadIfChanged` defaults to `true`, so `nixos-rebuild switch` reloads containers in place instead of restarting `tailscaled` and tearing down active connections.
 
-## Usage
+## Usage: prebuilt `extra-tailscale`
 
-Add the flake input and import `extra-tailscale.nixosModules.default`:
+Import `extra-tailscale.nixosModules.default`:
 
 ```nix
 {
@@ -54,7 +56,6 @@ services.extraTailscale.containers.peer2 = {
   allowedUsers = [ "alice" ];
 
   # Peers on this tailnet connect to <container-ts-ip>:9000 -> host 127.0.0.1:9000.
-  # Remap ports or enable PROXY protocol v1 when needed.
   exposeToTailscale = [
     9000
     {
@@ -64,7 +65,7 @@ services.extraTailscale.containers.peer2 = {
     }
   ];
 
-  # Optional: expose a remote peer port or tailscaled's SOCKS5 proxy onto host 127.0.0.1.
+  # Expose a remote peer port and tailscaled's SOCKS5 proxy onto host 127.0.0.1.
   exposeToHost = [
     {
       hostPort = 18080;
@@ -94,45 +95,64 @@ services.extraTailscale.containers.foreign = {
 };
 ```
 
-## Options
+## Usage: building a custom appliance on the primitive
 
-Top-level options under `services.extraTailscale`:
+Downstream NixOS modules that ship their own service and CLI import `extra-tailscale.nixosModules.primitive` instead of `default`:
 
-| Option | Default | Purpose |
-| --- | --- | --- |
-| `addressBase` | `"10.234"` | First two octets of container `/24` subnets (`<addressBase>.<index>.0/24`). |
-| `enableNat` | `true` | Default for per-container `enableNat`. |
-| `containers.<name>` | `{}` | Attribute set of isolated Tailscale containers. |
+```nix
+{ extra-tailscale, ... }:
+{
+  imports = [ extra-tailscale.nixosModules.primitive ];
 
-Per-container options under `services.extraTailscale.containers.<name>`:
+  services.tailscaleContainers.myapp = {
+    hostAddress = "10.233.71.1";
+    localAddress = "10.233.71.2";
+    tailscaleStateDir = "/var/lib/myapp/tailscale";
+    tailscaleSocketDir = null; # keep /run/tailscale private to the container
+    bridgeHostDir = "/run/myapp-bridge";
+    bridgeContainerDir = "/run/myapp-bridge";
+    blockPrivateEgress = false;
+    extraAllowedTCPPorts = [ 8318 ];
+    exposeToHost = [
+      {
+        hostPort = 8317;
+        socketName = "api.sock";
+        hostUnitName = "myapp-proxy";
+        containerUnitName = "myapp-bridge";
+        containerRequires = [ "myapp.service" ];
+        containerAfter = [ "myapp.service" ];
+      }
+    ];
+    extraBindMounts."/var/lib/myapp" = {
+      hostPath = "/var/lib/myapp";
+      isReadOnly = false;
+    };
+    extraConfig = { pkgs, ... }: {
+      # Container-internal services live here.
+    };
+  };
+}
+```
 
-| Option | Default | Purpose |
-| --- | --- | --- |
-| `enable` | `true` | Enable or disable this container. |
-| `containerName` | `<name>` | `systemd-nspawn` machine name (at most 11 chars for `ve-<name>`). |
-| `index` | `null` (uses `1`) | Subnet index `1..254`; `.1` host, `.2` container, `.16+` for `exposePeers`. |
-| `hostAddress` / `localAddress` | `<base>.<index>.1` / `.2` | Explicit veth IPv4 addresses (optional if `index` is set). |
-| `exposeToTailscale` | `[]` | TCP ports on `tailscale0` forwarded to host loopback via Unix socket. |
-| `exposeToHost` | `[]` | Host loopback TCP ports forwarded to a container or Tailscale peer target. |
-| `socks5ProxyPort` / `httpProxyPort` | `null` | Enable `tailscaled`'s SOCKS5 or HTTP outbound proxy and expose it on host `127.0.0.1`. |
-| `exposePeers` | `{}` | Remote peers mapped to constant host-routed IPs with MagicDNS tracking. |
-| `sshConfig.enable` | `true` | Write `Host <name>-<peer>` blocks into `/etc/ssh/ssh_config` for `exposePeers`. |
-| `tailscale.hostname` | host `networking.hostName` | Tailnet hostname announced by the container. |
-| `tailscale.shieldsUp` | `true` if no inbound ports | Pass `--shields-up` to `tailscale up`. |
-| `tailscale.authKeyFile` | `null` | Host string path to an auth key file, bind-mounted read-only for unattended login. |
-| `tailscale.extraUpFlags` / `extraSetFlags` / `extraDaemonFlags` | `[]` | Additional flags for `tailscale up`, `tailscale set`, and `tailscaled`. |
-| `blockPrivateEgress` | `true` | Drop outbound container traffic on `eth0` to private, CGNAT, loopback, link-local, and IPv6 addresses. |
-| `useHostResolvConf` / `nameservers` | `false` / `["1.1.1.1" "9.9.9.9"]` | Container DNS configuration (avoids host Tailscale `100.100.100.100`). |
-| `reloadIfChanged` | `true` | Reload the container in place on `nixos-rebuild switch`. |
-| `allowedUsers` / `allowedGroups` | `[]` | Users and groups granted scoped `NOPASSWD` Tailscale control and mirrored log access. |
-| `logMirror.enable` | `allowedUsers != [] \|\| allowedGroups != []` | Mirror the container journal to `/var/log/extra-tailscale/<name>` with POSIX ACLs. |
-| `extraInterfaces` / `extraMacvlans` | `[]` | Additional host interfaces or macvlans passed into the container. |
-| `extraAllowedTCPPorts` / `extraAllowedUDPPorts` | `[]` | Extra ports opened on `tailscale0` for services added via `extraConfig`. |
-| `extraConfig` | `{}` | Additional NixOS module merged into the container's `config`. |
+To build a custom-named CLI around `services.tailscaleContainers`, call `extra-tailscale.lib.mkCli`:
 
-## CLI
+```nix
+cli = extra-tailscale.lib.mkCli {
+  inherit pkgs lib;
+  commandName = "my-tailscale-ctl";
+  containers = [
+    {
+      logicalName = "myapp";
+      container = config.services.tailscaleContainers.myapp;
+      allowedUsers = [ "alice" ];
+    }
+  ];
+};
+```
 
-Enabling any container installs `extra-tailscale` with Bash, Zsh, and Fish completions:
+`mkCli` returns `{ package, helpers, sudoRules }`.
+
+## CLI (`extra-tailscale`)
 
 ```bash
 extra-tailscale list                         # list containers, port bridges, and peer mappings (no sudo)
@@ -153,4 +173,4 @@ extra-tailscale <name> shell                 # root shell inside container (alwa
 nix flake check
 ```
 
-The `vm-test` check boots a NixOS VM with two containers and verifies inbound port bridging, port remapping, PROXY protocol v1, outbound port bridging, `tailscaled` SOCKS5/HTTP proxies, L3 peer DNAT, `/etc/ssh/ssh_config` generation, private egress blocking, unprivileged CLI and journal mirror ACLs, and in-place container reload without dropping a live TCP stream.
+`eval-tests` checks both `nixosModules.primitive` (including verifying no `extra-tailscale` CLI is installed) and `nixosModules.extraTailscale`, plus assertion failures. `vm-test` boots a NixOS VM with two containers and tests inbound and outbound TCP bridging, port remapping, PROXY protocol v1, `tailscaled` SOCKS5/HTTP proxies, L3 peer DNAT, `/etc/ssh/ssh_config` generation, private egress blocking, unprivileged CLI and journal mirror ACLs, and in-place reload without restarting `tailscaled` or dropping a live TCP stream.
