@@ -22,7 +22,6 @@
 }:
 let
   cfg = config.services.tailscaleContainers;
-  hostName = config.networking.hostName;
   inherit (lib) mkOption types;
 
   formatHostPort =
@@ -511,7 +510,11 @@ let
           hostname = mkOption {
             type = types.nullOr types.str;
             default = null;
-            description = "Tailnet hostname announced by this container. When null, inherits the host's networking.hostName.";
+            description = ''
+              Optional hostname set for this container and announced to
+              Tailscale. When null, keeps the container's default hostname
+              (containerName).
+            '';
           };
 
           shieldsUp = mkOption {
@@ -612,6 +615,18 @@ let
             Remote peers on this container's tailnet exposed to the host as
             constant local IPs on the container's /24 (<prefix>.16 and up) via
             container DNAT and masquerade with MagicDNS tracking.
+          '';
+        };
+
+        legacyDnatTables = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = ''
+            Optional legacy ip-family nftables DNAT table names (for example
+            `["ts_untrusted_dnat"]`) atomically deleted inside the same
+            `nft -f` transaction when `ts-expose-sync` installs
+            `tailscale_container_dnat`, allowing zero-gap migration from older
+            standalone modules.
           '';
         };
 
@@ -878,10 +893,12 @@ let
           after = [ "container@${c.containerName}.service" ];
           bindsTo = [ "container@${c.containerName}.service" ];
           partOf = [ "container@${c.containerName}.service" ];
+          reloadIfChanged = true;
           serviceConfig = {
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = "${pkgs.iproute2}/bin/ip route replace ${c.computed.subnet} via ${c.localAddress} src ${c.hostAddress}";
+            ExecReload = "${pkgs.iproute2}/bin/ip route replace ${c.computed.subnet} via ${c.localAddress} src ${c.hostAddress}";
             ExecStop = "-${pkgs.iproute2}/bin/ip route del ${c.computed.subnet} via ${c.localAddress} src ${c.hostAddress}";
           };
         };
@@ -900,6 +917,9 @@ let
       mappingsFile = pkgs.writeText "ts-expose-${c.containerName}" (
         lib.concatMapStrings (m: "${m.ip} ${m.peer}\n") c.computed.peerMappings
       );
+      legacyDnatDeleteLines = lib.concatMapStrings (
+        t: "add table ip ${t}\ndelete table ip ${t}\n"
+      ) c.legacyDnatTables;
       daemonFlags =
         c.tailscale.extraDaemonFlags
         ++ lib.optional (
@@ -956,8 +976,8 @@ let
           imports = [ c.extraConfig ];
 
           system.stateVersion = lib.mkDefault "25.05";
-          networking.hostName = lib.mkOverride 900 (
-            if c.tailscale.hostname != null then c.tailscale.hostname else hostName
+          networking.hostName = lib.mkIf (c.tailscale.hostname != null) (
+            lib.mkOverride 900 c.tailscale.hostname
           );
 
           networking.useDHCP = lib.mkOverride 900 false;
@@ -997,6 +1017,11 @@ let
                 ct state established,related accept
                 iifname "lo" accept
                 iifname "eth0" ip saddr ${c.hostAddress} icmp type echo-request accept
+                ${lib.optionalString (!c.tailscale.shieldsUp) ''
+                  iifname { ${allowedIfacesNft} } icmp type echo-request accept
+                  iifname { ${allowedIfacesNft} } icmpv6 type { nd-redirect, 139 } drop
+                  iifname { ${allowedIfacesNft} } meta l4proto ipv6-icmp accept
+                ''}
                 ${lib.optionalString c.tailscale.openFirewall "udp dport ${toString c.tailscale.port} accept"}
                 ${lib.optionalString (inboundTcpPorts != [ ])
                   "iifname { ${allowedIfacesNft} } tcp dport { ${
@@ -1212,7 +1237,7 @@ let
                           done < ${mappingsFile}
                           if [ "$rules" != "$applied" ]; then
                             nft -f - <<EOF
-                        add table ip tailscale_container_dnat
+                        ${legacyDnatDeleteLines}add table ip tailscale_container_dnat
                         delete table ip tailscale_container_dnat
                         table ip tailscale_container_dnat {
                           chain prerouting {
@@ -1396,6 +1421,12 @@ in
               c.computed.peerMappings == [ ]
               || (c.computed.subnetPrefix != null && c.localAddress == "${c.computed.subnetPrefix}.2");
             message = "services.tailscaleContainers.${c.name}: when exposePeers is set, hostAddress and localAddress must be <a.b.c>.1 and <a.b.c>.2.";
+          }
+          {
+            assertion = builtins.all (
+              t: builtins.match "^[a-zA-Z_][a-zA-Z0-9_-]*$" t != null
+            ) c.legacyDnatTables;
+            message = "services.tailscaleContainers.${c.name}: legacyDnatTables entries must be valid nftables table names.";
           }
         ]
       ) enabledContainers;

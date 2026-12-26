@@ -555,6 +555,10 @@ let
 
       case "$sub" in
         status)
+          if [ "$#" -gt 0 ]; then
+            ts_readonly status "$@"
+            exit $?
+          fi
           printf '=== Container %s (machine=%s) ===\n' "$name" "$C_MACHINE"
           printf 'systemd:    %s\n' "$(systemctl is-active "container@$C_MACHINE.service" || true)"
           printf 'shields-up: %s\n' "$C_SHIELDS_UP"

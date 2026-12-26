@@ -67,11 +67,26 @@ let
         (lib.filter (a: !a.assertion) eval.config.assertions) == [ ]
         && !(hasPackageNamed eval "extra-tailscale")
         && c.tailscale.shieldsUp == false
+        && eval.config.containers.custom.config.networking.hostName == "custom"
         && (eval.config.systemd.sockets ? custom-proxy)
         && (eval.config.systemd.services ? custom-proxy)
         && !(eval.config.containers.custom.bindMounts ? "/var/lib/tailscale")
         && !(eval.config.containers.custom.bindMounts ? "/run/tailscale");
-      msg = "expected primitive module to pass without installing extra-tailscale CLI or null bindMounts";
+      msg = "expected primitive module to pass without installing extra-tailscale CLI, overriding container hostname, or null bindMounts";
+    }
+    {
+      name = "reject-invalid-legacy-dnat-table";
+      ok = lib.any (m: lib.hasInfix "valid nftables table names" m) (failedAssertions [
+        primitiveModule
+        {
+          services.tailscaleContainers.bad = {
+            hostAddress = "10.210.2.1";
+            localAddress = "10.210.2.2";
+            legacyDnatTables = [ "bad; drop" ];
+          };
+        }
+      ]);
+      msg = "expected invalid legacyDnatTables entry to fail assertion";
     }
     {
       name = "primitive-and-prebuilt-coexist-with-mkCli";

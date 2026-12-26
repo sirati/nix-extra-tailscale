@@ -53,6 +53,10 @@
             module = self.nixosModules.default;
             primitiveModule = self.nixosModules.primitive;
           };
+          handover-vm-test = import ./tests/handover-vm-test.nix {
+            inherit pkgs;
+            primitiveModule = self.nixosModules.primitive;
+          };
         }
       );
 

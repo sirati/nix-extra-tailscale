@@ -281,7 +281,7 @@ let
           hostname = mkOption {
             type = types.nullOr types.str;
             default = null;
-            description = "Tailnet hostname announced by this container. When null, inherits the host's networking.hostName.";
+            description = "Optional hostname set for this container and announced to Tailscale. When null, keeps the container's default hostname (containerName).";
           };
 
           shieldsUp = mkOption {
