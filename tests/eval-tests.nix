@@ -68,6 +68,9 @@ let
         && !(hasPackageNamed eval "extra-tailscale")
         && c.tailscale.shieldsUp == false
         && eval.config.containers.custom.config.networking.hostName == "custom"
+        && eval.config.containers.custom.config.networking.defaultGateway.address == "10.233.71.1"
+        && eval.config.containers.custom.config.networking.defaultGateway.interface == "eth0"
+        && eval.config.containers.custom.config.systemd.services.network-addresses-eth0.reloadIfChanged
         && (eval.config.systemd.sockets ? custom-proxy)
         && (eval.config.systemd.services ? custom-proxy)
         && !(eval.config.containers.custom.bindMounts ? "/var/lib/tailscale")

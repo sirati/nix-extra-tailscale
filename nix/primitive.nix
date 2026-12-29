@@ -917,6 +917,15 @@ let
       mappingsFile = pkgs.writeText "ts-expose-${c.containerName}" (
         lib.concatMapStrings (m: "${m.ip} ${m.peer}\n") c.computed.peerMappings
       );
+      localCidr = if lib.hasInfix "/" c.localAddress then c.localAddress else "${c.localAddress}/32";
+      hostIp = lib.head (lib.splitString "/" c.hostAddress);
+      eth0ReloadScript = pkgs.writeShellScript "network-addresses-eth0-reload" ''
+        set -euo pipefail
+        ${pkgs.iproute2}/bin/ip link set dev eth0 up
+        ${pkgs.iproute2}/bin/ip addr replace ${lib.escapeShellArg localCidr} dev eth0 nodad
+        ${pkgs.iproute2}/bin/ip -4 route replace ${lib.escapeShellArg hostIp} proto static dev eth0
+        ${pkgs.iproute2}/bin/ip -4 route replace default proto static via ${lib.escapeShellArg hostIp} dev eth0
+      '';
       legacyDnatDeleteLines = lib.concatMapStrings (
         t: "add table ip ${t}\ndelete table ip ${t}\n"
       ) c.legacyDnatTables;
@@ -984,6 +993,16 @@ let
           networking.useHostResolvConf = lib.mkOverride 900 c.useHostResolvConf;
           services.resolved.enable = lib.mkOverride 900 (!c.useHostResolvConf);
           networking.nameservers = lib.mkIf (!c.useHostResolvConf) (lib.mkOverride 900 c.nameservers);
+
+          # NixOS nixos-containers.nix only declares eth0.ipv4.addresses and
+          # leaves the host/default routes to container-init (boot-only).
+          # Declaring defaultGateway on eth0 ensures network-addresses-eth0
+          # always restores both routes if restarted, and reloading it in place
+          # avoids running preStop (`ip addr del`) during nixpkgs reloads.
+          networking.defaultGateway = lib.mkOverride 900 {
+            address = hostIp;
+            interface = "eth0";
+          };
 
           services.tailscale = {
             enable = true;
@@ -1115,148 +1134,155 @@ let
               ) c.computed.outboundBridges
             ));
 
-          systemd.services =
-            lib.optionalAttrs (c.tailscaleSocketDir != null) {
-              # /run/tailscale is bind-mounted from the host; keep the mount dir on stop.
-              tailscaled.serviceConfig.RuntimeDirectoryPreserve = "yes";
-            }
-            // (lib.listToAttrs (
-              map (
-                f:
-                let
-                  proxyProtoFlag = lib.optionalString (
-                    f.proxyProtocol != null
-                  ) "--proxy-protocol=${f.proxyProtocol} ";
-                in
-                lib.nameValuePair f.effectiveContainerUnitName {
-                  description = "Forward tailscale port ${toString f.tailscalePort} to host bridge socket";
-                  requires = [ "${f.effectiveContainerUnitName}.socket" ];
-                  after = [ "${f.effectiveContainerUnitName}.socket" ];
-                  reloadIfChanged = true;
-                  serviceConfig = {
-                    ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=${toString f.maxConnections} ${proxyProtoFlag}${c.bridgeContainerDir}/${f.effectiveSocketName}";
-                    ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
-                    LimitNOFILE = 524288;
-                    Restart = "on-failure";
-                    RestartSec = 2;
-                  };
-                }
-              ) c.computed.inboundBridges
-            ))
-            // (lib.listToAttrs (
-              map (
-                f:
-                lib.nameValuePair f.effectiveContainerUnitName {
-                  description = "Forward host bridge socket to ${formatHostPort f.targetAddress f.targetPort}";
-                  requires = [ "${f.effectiveContainerUnitName}.socket" ] ++ f.containerRequires;
-                  after = [ "${f.effectiveContainerUnitName}.socket" ] ++ f.containerAfter;
-                  reloadIfChanged = true;
-                  serviceConfig = {
-                    ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=${toString f.maxConnections} ${formatHostPort f.targetAddress f.targetPort}";
-                    ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
-                    LimitNOFILE = 524288;
-                    Restart = "on-failure";
-                    RestartSec = 2;
-                  };
-                }
-              ) c.computed.outboundBridges
-            ))
-            // lib.optionalAttrs (c.computed.peerMappings != [ ]) {
-              # systemd-sysctl is skipped in nspawn (/proc/sys is read-only),
-              # but /proc/sys/net of a private netns is writable.
-              ts-forwarding = {
-                wantedBy = [ "multi-user.target" ];
-                after = [ "nftables.service" ];
-                before = [ "ts-expose-sync.service" ];
+          systemd.services = {
+            network-addresses-eth0 = {
+              reloadIfChanged = true;
+              serviceConfig.ExecReload = "${eth0ReloadScript}";
+            };
+          }
+          // lib.optionalAttrs (c.tailscaleSocketDir != null) {
+            # /run/tailscale is bind-mounted from the host; keep the mount dir on stop.
+            tailscaled.serviceConfig.RuntimeDirectoryPreserve = "yes";
+          }
+          // (lib.listToAttrs (
+            map (
+              f:
+              let
+                proxyProtoFlag = lib.optionalString (
+                  f.proxyProtocol != null
+                ) "--proxy-protocol=${f.proxyProtocol} ";
+              in
+              lib.nameValuePair f.effectiveContainerUnitName {
+                description = "Forward tailscale port ${toString f.tailscalePort} to host bridge socket";
+                requires = [ "${f.effectiveContainerUnitName}.socket" ];
+                after = [ "${f.effectiveContainerUnitName}.socket" ];
+                reloadIfChanged = true;
                 serviceConfig = {
-                  Type = "oneshot";
-                  RemainAfterExit = true;
-                  ExecStart = "${pkgs.procps}/bin/sysctl -w net.ipv4.ip_forward=1";
+                  ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=${toString f.maxConnections} ${proxyProtoFlag}${c.bridgeContainerDir}/${f.effectiveSocketName}";
+                  ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
+                  LimitNOFILE = 524288;
+                  Restart = "on-failure";
+                  RestartSec = 2;
                 };
-              };
-
-              # Keep the DNAT table pointed at each peer's current tailnet IP
-              # resolved from its Tailscale DNS name (host IP stays constant).
-              ts-expose-sync = {
-                wantedBy = [ "multi-user.target" ];
-                after = [
-                  "tailscaled.service"
-                  "nftables.service"
-                  "ts-forwarding.service"
-                ];
-                wants = [ "tailscaled.service" ];
+              }
+            ) c.computed.inboundBridges
+          ))
+          // (lib.listToAttrs (
+            map (
+              f:
+              lib.nameValuePair f.effectiveContainerUnitName {
+                description = "Forward host bridge socket to ${formatHostPort f.targetAddress f.targetPort}";
+                requires = [ "${f.effectiveContainerUnitName}.socket" ] ++ f.containerRequires;
+                after = [ "${f.effectiveContainerUnitName}.socket" ] ++ f.containerAfter;
+                reloadIfChanged = true;
                 serviceConfig = {
-                  Restart = "always";
-                  RestartSec = 5;
-                  ExecStart = lib.getExe (
-                    pkgs.writeShellApplication {
-                      name = "ts-expose-sync";
-                      runtimeInputs = [
-                        pkgs.coreutils
-                        pkgs.jq
-                        pkgs.nftables
-                        pkgs.tailscale
-                      ];
-                      text = ''
-                        resolve_peer() {
-                          local peer="$1" tip=""
-                          if [[ "$peer" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                            printf '%s\n' "$peer"
-                            return 0
-                          fi
-                          tip=$(tailscale ip -4 "$peer" 2>/dev/null | head -n1 || true)
-                          if [[ "$tip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                            printf '%s\n' "$tip"
-                            return 0
-                          fi
-                          tip=$(tailscale status --json 2>/dev/null | jq -r --arg p "''${peer%.}" '
-                            .Peer // {} | to_entries[].value
-                            | select(((.DNSName // "" | rtrimstr(".")) | ascii_downcase) == ($p | ascii_downcase)
-                                  or ((.HostName // "") | ascii_downcase) == ($p | ascii_downcase))
-                            | (.TailscaleIPs // [])[]
-                            | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                          ' | head -n1 || true)
-                          if [[ "$tip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                            printf '%s\n' "$tip"
-                            return 0
-                          fi
-                          return 1
-                        }
-
-                        applied="-"
-                        while true; do
-                          rules=""
-                          while IFS=' ' read -r ip peer || [ -n "$ip" ]; do
-                            [ -n "$ip" ] || continue
-                            if ! tip=$(resolve_peer "$peer"); then
-                              echo "peer $peer not resolvable yet" >&2
-                              continue
-                            fi
-                            rules="$rules
-                        iifname \"eth0\" ip daddr $ip dnat to $tip"
-                          done < ${mappingsFile}
-                          if [ "$rules" != "$applied" ]; then
-                            nft -f - <<EOF
-                        ${legacyDnatDeleteLines}add table ip tailscale_container_dnat
-                        delete table ip tailscale_container_dnat
-                        table ip tailscale_container_dnat {
-                          chain prerouting {
-                            type nat hook prerouting priority dstnat; policy accept;
-                            $rules
-                          }
-                        }
-                        EOF
-                            applied="$rules"
-                            echo "applied:$rules"
-                          fi
-                          sleep 20
-                        done
-                      '';
-                    }
-                  );
+                  ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=${toString f.maxConnections} ${formatHostPort f.targetAddress f.targetPort}";
+                  ExecReload = "${pkgs.util-linux}/bin/prlimit --pid $MAINPID --nofile=524288:524288";
+                  LimitNOFILE = 524288;
+                  Restart = "on-failure";
+                  RestartSec = 2;
                 };
+              }
+            ) c.computed.outboundBridges
+          ))
+          // lib.optionalAttrs (c.computed.peerMappings != [ ]) {
+            # systemd-sysctl is skipped in nspawn (/proc/sys is read-only),
+            # but /proc/sys/net of a private netns is writable.
+            ts-forwarding = {
+              wantedBy = [ "multi-user.target" ];
+              after = [ "nftables.service" ];
+              before = [ "ts-expose-sync.service" ];
+              reloadIfChanged = true;
+              serviceConfig = {
+                Type = "oneshot";
+                RemainAfterExit = true;
+                ExecStart = "${pkgs.procps}/bin/sysctl -w net.ipv4.ip_forward=1";
+                ExecReload = "${pkgs.procps}/bin/sysctl -w net.ipv4.ip_forward=1";
               };
             };
+
+            # Keep the DNAT table pointed at each peer's current tailnet IP
+            # resolved from its Tailscale DNS name (host IP stays constant).
+            ts-expose-sync = {
+              wantedBy = [ "multi-user.target" ];
+              after = [
+                "tailscaled.service"
+                "nftables.service"
+                "ts-forwarding.service"
+              ];
+              wants = [ "tailscaled.service" ];
+              serviceConfig = {
+                Restart = "always";
+                RestartSec = 5;
+                ExecStart = lib.getExe (
+                  pkgs.writeShellApplication {
+                    name = "ts-expose-sync";
+                    runtimeInputs = [
+                      pkgs.coreutils
+                      pkgs.jq
+                      pkgs.nftables
+                      pkgs.tailscale
+                    ];
+                    text = ''
+                      resolve_peer() {
+                        local peer="$1" tip=""
+                        if [[ "$peer" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                          printf '%s\n' "$peer"
+                          return 0
+                        fi
+                        tip=$(tailscale ip -4 "$peer" 2>/dev/null | head -n1 || true)
+                        if [[ "$tip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                          printf '%s\n' "$tip"
+                          return 0
+                        fi
+                        tip=$(tailscale status --json 2>/dev/null | jq -r --arg p "''${peer%.}" '
+                          .Peer // {} | to_entries[].value
+                          | select(((.DNSName // "" | rtrimstr(".")) | ascii_downcase) == ($p | ascii_downcase)
+                                or ((.HostName // "") | ascii_downcase) == ($p | ascii_downcase))
+                          | (.TailscaleIPs // [])[]
+                          | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                        ' | head -n1 || true)
+                        if [[ "$tip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                          printf '%s\n' "$tip"
+                          return 0
+                        fi
+                        return 1
+                      }
+
+                      applied="-"
+                      while true; do
+                        rules=""
+                        while IFS=' ' read -r ip peer || [ -n "$ip" ]; do
+                          [ -n "$ip" ] || continue
+                          if ! tip=$(resolve_peer "$peer"); then
+                            echo "peer $peer not resolvable yet" >&2
+                            continue
+                          fi
+                          rules="$rules
+                      iifname \"eth0\" ip daddr $ip dnat to $tip"
+                        done < ${mappingsFile}
+                        if [ "$rules" != "$applied" ]; then
+                          nft -f - <<EOF
+                      ${legacyDnatDeleteLines}add table ip tailscale_container_dnat
+                      delete table ip tailscale_container_dnat
+                      table ip tailscale_container_dnat {
+                        chain prerouting {
+                          type nat hook prerouting priority dstnat; policy accept;
+                          $rules
+                        }
+                      }
+                      EOF
+                          applied="$rules"
+                          echo "applied:$rules"
+                        fi
+                        sleep 20
+                      done
+                    '';
+                  }
+                );
+              };
+            };
+          };
         };
     };
 

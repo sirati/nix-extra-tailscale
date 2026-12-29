@@ -166,9 +166,15 @@ pkgs.testers.runNixOSTest {
     { config, lib, ... }:
     {
       imports = [ primitiveModule ];
-      options.test.migrated = lib.mkOption {
-        type = lib.types.bool;
-        default = false;
+      options.test = {
+        migrated = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
+        eth0Churn = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+        };
       };
       config = {
         virtualisation.memorySize = 2048;
@@ -495,7 +501,14 @@ pkgs.testers.runNixOSTest {
                 containerAfter = [ "app-local-8317.service" ];
               }
             ];
-            extraConfig = proxyctAppConfig;
+            extraConfig =
+              { pkgs, ... }:
+              {
+                imports = [ proxyctAppConfig ];
+                systemd.services.network-addresses-eth0.environment = lib.mkIf config.test.eth0Churn {
+                  VMTEST_ETH0_CHURN = "1";
+                };
+              };
           };
 
           untrusted = {
@@ -526,12 +539,21 @@ pkgs.testers.runNixOSTest {
                   pkgs.iproute2
                   pkgs.python3
                 ];
+                systemd.services.network-addresses-eth0.environment = lib.mkIf config.test.eth0Churn {
+                  VMTEST_ETH0_CHURN = "1";
+                };
               };
           };
         };
 
-        specialisation.migrated.configuration = {
-          test.migrated = true;
+        specialisation = {
+          migrated.configuration = {
+            test.migrated = true;
+          };
+          eth0Churn.configuration = {
+            test.migrated = true;
+            test.eth0Churn = true;
+          };
         };
       };
     };
@@ -708,5 +730,73 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl restart container@untrusted.service")
         machine.wait_for_unit("untrusted-tailscale-untrusted-routes.service")
         machine.succeed("ip route show 10.210.1.0/24 | grep -q 'via 10.210.1.2'")
+
+    with subtest("network-addresses-eth0 reloads in place without wiping routes, self-heals broken eth0, and survives restart"):
+        # Re-attach peer_u after the container restart above so we can hold a live
+        # DNAT TCP stream across a network-addresses-eth0 unit change (like a nixpkgs bump).
+        in_ct("untrusted", """
+          ip netns add peer_u
+          ip link add tailscale0 type veth peer name veth_u netns peer_u
+          ip addr add 100.64.77.1/24 dev tailscale0
+          ip link set tailscale0 up
+          ip netns exec peer_u ip link set lo up
+          ip netns exec peer_u ip addr add 100.64.77.2/24 dev veth_u
+          ip netns exec peer_u ip link set veth_u up
+          ip netns exec peer_u ip route add default via 100.64.77.1
+          nohup ip netns exec peer_u ${tcpServer} 100.64.77.2 2323 spider2323 >/tmp/peer_u.log 2>&1 &
+        """)
+        machine.wait_until_succeeds(
+            "nixos-container run untrusted -- ip netns exec peer_u ss -ltn | grep -q '100.64.77.2:2323 '"
+        )
+        machine.wait_until_succeeds(
+            "nixos-container run untrusted -- nft list table ip tailscale_container_dnat | grep -q '100.64.77.2'"
+        )
+
+        # Baseline: both containers have host /32 and default routes on eth0 and answer ping.
+        machine.succeed("ping -c 1 -W 2 10.210.1.2")
+        machine.succeed("ping -c 1 -W 2 10.233.71.2")
+        u_routes = in_ct("untrusted", "ip -4 route show dev eth0")
+        assert "10.210.1.1" in u_routes and "default via 10.210.1.1" in u_routes, u_routes
+        p_routes = in_ct("proxyct", "ip -4 route show dev eth0")
+        assert "10.233.71.1" in p_routes and "default via 10.233.71.1" in p_routes, p_routes
+
+        # Simulate a nixpkgs bump changing network-addresses-eth0.service inside both containers
+        # while holding a live DNAT stream across untrusted.
+        untrusted_pid_before = host_pid("container@untrusted.service")
+        proxyct_pid_before = host_pid("container@proxyct.service")
+        machine.succeed("nohup ${streamProbe} 10.210.1.16 2323 'spider2323|' /tmp/s4.ready /tmp/s4.finish /tmp/s4.done >/tmp/s4.log 2>&1 &")
+        machine.wait_until_succeeds("test -f /tmp/s4.ready")
+
+        out = machine.succeed("/run/booted-system/specialisation/eth0Churn/bin/switch-to-configuration test 2>&1")
+        print(out)
+
+        assert host_pid("container@untrusted.service") == untrusted_pid_before, "container@untrusted restarted!"
+        assert host_pid("container@proxyct.service") == proxyct_pid_before, "container@proxyct restarted!"
+        machine.succeed("touch /tmp/s4.finish")
+        machine.wait_until_succeeds("test -f /tmp/s4.done")
+
+        # Routes and ping survive network-addresses-eth0 reload in both containers.
+        machine.succeed("ping -c 1 -W 2 10.210.1.2")
+        machine.succeed("ping -c 1 -W 2 10.233.71.2")
+        u_routes = in_ct("untrusted", "ip -4 route show dev eth0")
+        assert "10.210.1.1" in u_routes and "default via 10.210.1.1" in u_routes, u_routes
+        p_routes = in_ct("proxyct", "ip -4 route show dev eth0")
+        assert "10.233.71.1" in p_routes and "default via 10.233.71.1" in p_routes, p_routes
+
+        # Simulate a container whose eth0 routes were already wiped by an older nixpkgs reload,
+        # then verify switching back reloads network-addresses-eth0 and self-heals in place.
+        in_ct("untrusted", "ip -4 route del default dev eth0 && ip -4 route del 10.210.1.1 dev eth0")
+        machine.fail("ping -c 1 -W 1 10.210.1.2")
+        machine.succeed("/run/booted-system/specialisation/migrated/bin/switch-to-configuration test 2>&1")
+        assert host_pid("container@untrusted.service") == untrusted_pid_before, "container@untrusted restarted during self-heal!"
+        machine.succeed("ping -c 1 -W 2 10.210.1.2")
+        assert machine.succeed(tcp_roundtrip("10.210.1.16", 2323, "healed\n")) == "spider2323|peer=100.64.77.1|healed\n"
+
+        # Even a manual systemctl restart of network-addresses-eth0 restores both routes.
+        in_ct("untrusted", "systemctl restart network-addresses-eth0.service")
+        machine.succeed("ping -c 1 -W 2 10.210.1.2")
+        u_routes = in_ct("untrusted", "ip -4 route show dev eth0")
+        assert "10.210.1.1" in u_routes and "default via 10.210.1.1" in u_routes, u_routes
+        assert machine.succeed(tcp_roundtrip("10.210.1.16", 2323, "restarted\n")) == "spider2323|peer=100.64.77.1|restarted\n"
   '';
 }
